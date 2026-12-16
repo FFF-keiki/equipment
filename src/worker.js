@@ -1,4 +1,4 @@
-import { snapshot, editCell, createAsset, allocateAsset } from './google.js';
+import { snapshot, editCell, createAsset, allocateAsset, adjustStock } from './google.js';
 import { demoPeople, demoRows, demoHistory } from './demo.js';
 
 // Service-account credentials remain on the Cloudflare Worker only.
@@ -98,7 +98,7 @@ export default {
         // Include status for 409 conflicts so the UI can refresh.
         return response;
       }
-      if (['/api/edit','/api/create'].includes(url.pathname) && request.method === 'POST') {
+      if (['/api/edit','/api/create','/api/stock'].includes(url.pathname) && request.method === 'POST') {
         if (demo) return json({ok:true,demo:true});
         if (!hub(env)) return json({error:'在庫操作には SHEET_EVENTS の Durable Object が必要です。'},503);
         const input=await bodyOf(request);
@@ -152,12 +152,12 @@ export class SheetEventHub {
       try { return json({ok:true,...await run}); }
       catch(error) { return json({error:error.message||'在庫更新に失敗しました。'},error.status||400); }
     }
-    if (['/edit','/create'].includes(path) && request.method === 'POST') {
+    if (['/edit','/create','/stock'].includes(path) && request.method === 'POST') {
       let input;
       try { input=await bodyOf(request); }
       catch(error) { return json({error:error.message},400); }
       const run=this.writeQueue.then(async () => {
-        const result=path==='/edit' ? await editCell(this.env,input) : await createAsset(this.env,input);
+        const result=path==='/edit' ? await editCell(this.env,input) : path==='/stock' ? await adjustStock(this.env,input) : await createAsset(this.env,input);
         if(path==='/create'||result.changed) {
           try { await this.broadcast(); }
           catch(error) { result.warning=[result.warning,`変更通知の配信に失敗しました: ${error.message}`].filter(Boolean).join(' / '); }

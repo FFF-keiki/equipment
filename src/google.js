@@ -1,3 +1,4 @@
+import { planStockChange } from './stock.js';
 import { asCount, colToIndex, indexToCol, normalizeCell, parseSheet, sheetRef, validateEdit, planAllocation } from './domain.js';
 
 const tokens = new Map();
@@ -171,6 +172,24 @@ export async function allocateAsset(env, input) {
     warning = `割当数と備品数は保存されましたが、履歴記録に失敗しました: ${err.message}`;
   }
   return {changed:true,assigned:transfer.nextAssigned,spares:transfer.nextSpares,warning};
+}
+
+// Procure or dispose stock only; F/H formulas and person columns are never written.
+export async function adjustStock(env,input) {
+  const c=cfg(env);
+  const sheetRow=Number(input.sheetRow);
+  if(!Number.isSafeInteger(sheetRow)||sheetRow<Number(c.FIRST_DATA_ROW)||sheetRow>Number(c.MAX_DATA_ROWS))throw new Error('不正な行番号です。');
+  const cells=(await getValues(env,sheetRef(c.SHEET_TAB,`A${sheetRow}:G${sheetRow}`)))[0]||[];
+  const name=normalizeCell(cells[1]);
+  if(!name||name!==normalizeCell(input.expectedName))throw new ConflictError('機材の行が変更されています。最新の状態に更新してください。');
+  const change=planStockChange({currentSpares:normalizeCell(cells[6]),expectedSpares:input.expectedSpares,delta:input.delta});
+  await writeValues(env,[{range:sheetRef(c.SHEET_TAB,`G${sheetRow}`),values:[[change.after]]}],'RAW');
+  let warning='';
+  const action=change.delta>0?'仕入れ・入庫':'処分・在庫減';
+  try {
+    await appendAudit(env,[new Date().toISOString(),input.actor||'未指定',action,String(sheetRow),name,'備品（保管分）',String(change.before),String(change.after),`数量: ${Math.abs(change.delta)} / ${normalizeCell(input.note).slice(0,300)}`]);
+  } catch(error) { warning=`数量は保存されましたが、履歴の記録に失敗しました: ${error.message}`; }
+  return {changed:true,stock:change.after,warning};
 }
 
 export async function createAsset(env, input) {

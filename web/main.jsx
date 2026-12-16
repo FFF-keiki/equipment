@@ -14,7 +14,7 @@ import { allocationDelta } from './grid-edit.js';
 const FIELD_MAP={A:'category',B:'name',C:'model',D:'note',E:'updatedAt',G:'spares',I:'purchasedAt',J:'lifespan'};
 const FIELDS=[['A','カテゴリ'],['B','備品名'],['C','型番'],['D','備考'],['E','記載・更新日'],['G','備品数（保管分）'],['I','購入日'],['J','耐用年数']];
 const DEMO_KEY='equipment-manager-demo-v1';
-const nav=[{id:'dashboard',label:'ダッシュボード',icon:LayoutDashboard},{id:'assets',label:'機材一覧',icon:Boxes},{id:'people',label:'個人別の使用状況',icon:UsersRound},{id:'history',label:'変更履歴',icon:History}];
+const nav=[{id:'dashboard',label:'ダッシュボード',icon:LayoutDashboard},{id:'stock',label:'入庫・処分',icon:Warehouse},{id:'transfer',label:'貸出・返却',icon:ArrowDownRight},{id:'assets',label:'機材一覧',icon:Boxes},{id:'people',label:'個人別の使用状況',icon:UsersRound},{id:'history',label:'変更履歴',icon:History}];
 const count=n=>{const x=Number(String(n??'').replaceAll(',',''));return Number.isFinite(x)?x:0};
 const fmt=n=>new Intl.NumberFormat('ja-JP').format(n||0);
 const dateTime=iso=>{if(!iso)return '—'; const d=new Date(iso);return Number.isNaN(d.valueOf())?iso:d.toLocaleString('ja-JP',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})};
@@ -118,7 +118,7 @@ function App(){
   const doEdit=async({row,column,value,reason=''})=>{
     const key=FIELD_MAP[column];const p=people.find(p=>p.column===column);
     const expected=p?(row.allocations[column]||''):String(row[key]||'');
-    const input={sheetRow:row.sheetRow,column,value:String(value),expected,expectedName:row.name,actor:currentOperator?.name||'',note:reason};
+    const input={sheetRow:row.sheetRow,column,value:String(value),expected,expectedName:row.name,actor:currentOperator?.name||'未指定',note:reason};
     if(session.mode==='demo'){
       const current=demoRef.current||data;
       const next={...current,rows:current.rows.map(r=>{
@@ -128,7 +128,7 @@ function App(){
         else x[key]=String(value);
         if(p||column==='G'){x.active=String(getPeopleCount(x));x.total=String(count(x.active)+count(x.spares))}
         return x;
-      }),history:[{time:new Date().toISOString(),actor:currentOperator.name,action:p?'割当変更':'備品情報更新',sheetRow:row.sheetRow,asset:row.name,person:p?.name||(FIELDS.find(f=>f[0]===column)?.[1]||''),before:expected,after:String(value),detail:reason},...current.history].slice(0,150)};
+      }),history:[{time:new Date().toISOString(),actor:currentOperator?.name||'未指定',action:p?'割当変更':'備品情報更新',sheetRow:row.sheetRow,asset:row.name,person:p?.name||(FIELDS.find(f=>f[0]===column)?.[1]||''),before:expected,after:String(value),detail:reason},...current.history].slice(0,150)};
       updateDemo(next);return {ok:true};
     }
     const out=await request('/api/edit',{method:'POST',body:JSON.stringify(input)});
@@ -136,8 +136,8 @@ function App(){
   };
   // An allocation is a STOCK TRANSFER, not a stand-alone person-cell edit:
   // person increases => G warehouse count decreases, and vice versa.
-  const changeAllocation=async(row,p,delta,closeAfter=false)=>{
-    if(!ensureOperator()||busy)return;
+  const changeAllocation=async(row,p,delta,closeAfter=false,requireOperator=true)=>{
+    if((requireOperator&&!ensureOperator())||busy)return;
     if(!Number.isSafeInteger(delta)||delta===0)return;
     const assigned=itemCount(row,p), spares=count(row.spares);
     if(delta>spares){notify(`備品が不足しています（残り${spares}点）。`,'err');return}
@@ -156,7 +156,7 @@ function App(){
           x.active=String(getPeopleCount(x));
           x.total=String(count(x.active)+nextSpares);
           return x;
-        }),history:[{time:new Date().toISOString(),actor:currentOperator.name,action:delta>0?'貸出・割当':'返却・在庫戻し',sheetRow:row.sheetRow,asset:row.name,person:p.name,before:String(assigned),after:String(assigned+delta),detail:`備品数 ${spares} → ${spares-delta}`} ,...current.history].slice(0,150)};
+        }),history:[{time:new Date().toISOString(),actor:currentOperator?.name||'未指定',action:delta>0?'貸出・割当':'返却・在庫戻し',sheetRow:row.sheetRow,asset:row.name,person:p.name,before:String(assigned),after:String(assigned+delta),detail:`備品数 ${spares} → ${spares-delta}`} ,...current.history].slice(0,150)};
         updateDemo(next);
       }else{
         const out=await request('/api/allocation',{method:'POST',body:JSON.stringify({
@@ -164,7 +164,7 @@ function App(){
           expectedName:row.name,expectedPersonName:p.name,
           expectedAssigned:String(row.allocations?.[p.column]??''),
           expectedSpares:String(row.spares??''),
-          actor:currentOperator.name
+          actor:currentOperator?.name||'未指定'
         })});
         if(out.warning)notify(out.warning,'err');
         await refresh({silent:true});
@@ -174,8 +174,32 @@ function App(){
     }catch(e){notify(e.message,'err');if(session.mode!=='demo'&&e.status===409)await refresh({silent:true})}
     finally{setBusy(false)}
   };
+  const adjustInventory=async(row,delta,note='')=>{
+    if(busy)return;
+    const current=count(row.spares);
+    if(!Number.isSafeInteger(delta)||delta===0||Math.abs(delta)>99999){notify('数量は1〜99999点で入力してください。','err');return}
+    if(current+delta<0){notify(`処分できるのは保管中の${current}点までです。`,'err');return}
+    if(current+delta>99999){notify('備品数が上限を超えます。','err');return}
+    setBusy(true);
+    try{
+      if(session.mode==='demo'){
+        const latest=demoRef.current||data;
+        const currentRow=latest.rows.find(r=>r.sheetRow===row.sheetRow);
+        if(!currentRow||count(currentRow.spares)!==current){throw new Error('備品数が変更されています。最新の状態を確認してください。')}
+        const newCount=current+delta;
+        const next={...latest,rows:latest.rows.map(r=>r.sheetRow!==row.sheetRow?r:{...r,spares:String(newCount),total:String(count(r.active)+newCount)}),history:[{time:new Date().toISOString(),actor:currentOperator?.name||'未指定',action:delta>0?'仕入れ・入庫':'処分・在庫減',sheetRow:row.sheetRow,asset:row.name,person:'備品（保管分）',before:String(current),after:String(newCount),detail:note},...latest.history].slice(0,150)};
+        updateDemo(next);
+      }else{
+        const out=await request('/api/stock',{method:'POST',body:JSON.stringify({sheetRow:row.sheetRow,expectedName:row.name,expectedSpares:String(row.spares??''),delta,note,actor:currentOperator?.name||'未指定'})});
+        if(out.warning)notify(out.warning,'err');
+        await refresh({silent:true});
+      }
+      notify(`「${row.name}」を${Math.abs(delta)}点${delta>0?'入庫':'処分'}しました`);
+    }catch(error){notify(error.message,'err');if(session.mode!=='demo'&&error.status===409)await refresh({silent:true})}
+    finally{setBusy(false)}
+  };
   const saveItem=async(row,fields)=>{
-    if(!ensureOperator()||busy)return;
+    if(busy)return;
     const changes=['A','C','D','E','G','I','J','B'].filter(col=>String(fields[FIELD_MAP[col]]??'')!==String(row[FIELD_MAP[col]]??''));
     if(!changes.length){setModal(null);return}
     setBusy(true);
@@ -185,15 +209,15 @@ function App(){
     }catch(e){notify(`保存が途中で停止しました：${e.message}`,'err');if(session.mode!=='demo')await refresh({silent:true})}finally{setBusy(false)}
   };
   const createItem=async(fields)=>{
-    if(!ensureOperator()||busy)return;
+    if(busy)return;
     if(!fields.name?.trim()){notify('備品名を入力してください。','err');return}
     setBusy(true);
     try{
       if(session.mode==='demo'){
         const sheetRow=Math.max(2,...rows.map(r=>r.sheetRow))+1;
         const item={sheetRow,category:fields.category||'',name:fields.name,model:fields.model||'',note:fields.note||'',updatedAt:new Date().toLocaleDateString('ja-JP'),active:'0',spares:String(fields.spares||0),total:String(fields.spares||0),purchasedAt:fields.purchasedAt||'',lifespan:fields.lifespan||'',allocations:{}};
-        updateDemo({...data,rows:[...rows,item],history:[{time:new Date().toISOString(),actor:currentOperator.name,action:'備品追加',sheetRow,asset:fields.name,person:'',before:'',after:fields.spares||'0'},...history]});
-      }else{const result=await request('/api/create',{method:'POST',body:JSON.stringify({...fields,actor:currentOperator.name})});if(result.warning)notify(result.warning,'err');await refresh({silent:true})}
+        updateDemo({...data,rows:[...rows,item],history:[{time:new Date().toISOString(),actor:currentOperator?.name||'未指定',action:'備品追加',sheetRow,asset:fields.name,person:'',before:'',after:fields.spares||'0'},...history]});
+      }else{const result=await request('/api/create',{method:'POST',body:JSON.stringify({...fields,actor:currentOperator?.name||'未指定'})});if(result.warning)notify(result.warning,'err');await refresh({silent:true})}
       setModal(null);notify('新しい機材を登録しました');
     }catch(e){notify(e.message,'err');if(e.status===409)await refresh({silent:true})}finally{setBusy(false)}
   };
@@ -204,11 +228,13 @@ function App(){
     <aside className={'sidebar'+(sideOpen?' show':'')}><div className="brand"><div className="brand-icon"><Boxes size={22}/></div><div><strong>機材管理</strong><small>EQUIPMENT DESK</small></div></div><div className="sidebar-label">WORKSPACE</div><nav>{nav.map(n=><button key={n.id} className={'nav-link'+(page===n.id?' active':'')} onClick={()=>switchPage(n.id)}><n.icon size={19}/><span>{n.label}</span>{page===n.id&&<span className="nav-indicator"/>}</button>)}</nav><div className="side-spacer"/><div className="side-bottom"><div className="source-panel"><div className="source-logo"><FileSpreadsheet size={21}/></div><div><strong>Google Sheets連携</strong><small>{session.mode==='demo'?'デモデータを表示中':'原本と双方向で同期'}</small></div><span className={'status-dot'+(lastError?' offline':'')}/></div><div className="source-hint">{session.mode==='demo'?'編集内容はこのブラウザに保存されます。':'変更は原本へ保存。外部の変更は通知を受けて取得します。定期取得は行いません。'}</div></div></aside>
     {sideOpen&&<div className="mobile-backdrop" onClick={()=>setSideOpen(false)}/>}
     <div className="main-area"><header className="topbar"><div className="topbar-left"><IconButton icon={Menu} title="メニュー" onClick={()=>setSideOpen(true)}/><div className="breadcrumb">ワークスペース <ChevronRight size={14}/> <strong>{nav.find(n=>n.id===page)?.label}</strong></div></div><div className="topbar-right"><div className={'connection'+(lastError?' error-connection':'')}><span className="status-dot"/>{session.mode==='demo'?'デモモード':lastError?'同期エラー':syncing?'同期中':'同期済み'}</div><div className="operator"><UserRound size={17}/><select aria-label="操作する人" value={operator} onChange={e=>setOperatorPersist(e.target.value)}><option value="">操作する人を選択</option>{people.map(p=><option key={p.column} value={p.column}>{p.name}</option>)}</select><ChevronDown size={14}/></div><IconButton icon={RefreshCw} title="最新の状態に更新" onClick={()=>refresh()} disabled={syncing}/></div></header>
-    <main className="content"><div className="page-top"><div><div className="eyebrow">EQUIPMENT MANAGEMENT <span className="eyebrow-line"/></div><h1>{page==='dashboard'?'機材管理 ダッシュボード':page==='assets'?'機材一覧':page==='people'?'個人別の使用状況':'変更履歴'}</h1><p>{page==='dashboard'?'事務所全体の保有機材と使用状況を確認できます。':page==='assets'?'機材の登録情報・稼働数・保管在庫を管理します。':page==='people'?'スタッフごとの機材の割当状況を確認・更新します。':'Webから行われた操作を記録しています。'}</p></div><div className="page-actions">{data?.sheetUrl&&<a className="button light" href={data.sheetUrl} target="_blank" rel="noreferrer"><FileSpreadsheet size={16}/> スプシを開く <ExternalLink size={13}/></a>}{page==='assets'&&<button className="button primary" onClick={()=>setModal({kind:'create'})}><Plus size={17}/> 機材を追加</button>}{page==='dashboard'&&<button className="button primary" onClick={()=>switchPage('assets')}><Boxes size={17}/> 機材一覧を見る</button>}</div></div>
+    <main className="content"><div className="page-top"><div><div className="eyebrow">EQUIPMENT MANAGEMENT <span className="eyebrow-line"/></div>{page!=='dashboard'&&<button type="button" className="back-dashboard" onClick={()=>switchPage('dashboard')}><ArrowLeft size={15}/> ダッシュボードに戻る</button>}<h1>{nav.find(n=>n.id===page)?.label==='ダッシュボード'?'機材管理 ダッシュボード':nav.find(n=>n.id===page)?.label}</h1><p>{{dashboard:'事務所全体の保有機材と使用状況を確認できます。',stock:'機材を仕入れた・処分したときに、保管在庫を数量だけで更新します。',transfer:'誰がどの機材を使う・返すかを選んで更新します。',assets:'機材の登録情報・稼働数・保管在庫を管理します。',people:'スタッフごとの機材の割当状況を確認・更新します。',history:'Webから行われた操作を記録しています。'}[page]}</p></div><div className="page-actions">{data?.sheetUrl&&<a className="button light" href={data.sheetUrl} target="_blank" rel="noreferrer"><FileSpreadsheet size={16}/> スプシを開く <ExternalLink size={13}/></a>}{page==='assets'&&<button className="button primary" onClick={()=>setModal({kind:'create'})}><Plus size={17}/> 機材を追加</button>}{page==='dashboard'&&<button className="button primary" onClick={()=>switchPage('assets')}><Boxes size={17}/> 機材一覧を見る</button>}</div></div>
     {session.mode==='demo'&&<div className="demo-banner"><CircleAlert size={16}/> これはサンプルデータです。実際のスプシと双方向接続するには README に従って設定してください。</div>}
     {lastError&&<div className="notice error"><CloudOff size={18}/><div><strong>スプレッドシートの更新を取得できませんでした。</strong><p>{lastError}（直前の表示を維持しています）</p></div><button className="text-link" onClick={()=>refresh()}>再試行</button></div>}
     {page==='dashboard'&&<Dashboard summary={summary} rows={rows} people={people} history={history} onNavigate={switchPage} onSelectPerson={col=>{setPersonColumn(col);setPeopleMode('selected');switchPage('people')}}/>}
-    {page==='assets'&&<><div className="toolbar"><div className="search"><Search size={18}/><input aria-label="機材を検索" placeholder="機材名、型番、備考で検索..." value={query} onChange={e=>setQuery(e.target.value)}/>{query&&<button title="検索を消去" onClick={()=>setQuery('')}><X size={16}/></button>}</div><div className="category-select"><Filter size={15}/><select value={category} onChange={e=>setCategory(e.target.value)}>{categories.map(c=><option key={c}>{c}</option>)}</select><ChevronDown size={14}/></div><span className="result-count">{filteredRows.length} 件の機材</span></div><div className="table-wrap"><table className="asset-table"><thead><tr><th>機材情報</th><th>カテゴリ</th><th className="num">稼働</th><th className="num">備品</th><th className="num">総数</th><th className="right">操作</th></tr></thead><tbody>{filteredRows.map(r=><tr key={r.sheetRow} className="asset-row-clickable" tabIndex={0} role="button" aria-label={`${r.name}の機材情報を編集`} onClick={()=>setModal({kind:'edit',row:r})} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();setModal({kind:'edit',row:r})}}}><td><div className="asset-cell"><span className="equipment-icon"><Monitor size={19}/></span><div><strong>{r.name}</strong><small>{r.model||'型番未登録'}</small></div></div></td><td><Tag color={r.category==='作業環境'?'blue':r.category==='周辺機器'?'purple':'neutral'}>{r.category||'未分類'}</Tag></td><td className="num"><b>{r.active===''?'—':r.active}</b></td><td className="num"><b>{r.spares===''?'—':r.spares}</b></td><td className="num"><b>{r.total===''?'—':r.total}</b></td><td className="right"><div className="row-actions"><button className="small-button subtle" onClick={e=>{e.stopPropagation();setModal({kind:'edit',row:r})}}>編集 <ChevronRight size={14}/></button></div></td></tr>)}</tbody></table>{filteredRows.length===0&&<Blank icon={Search} title="該当する機材がありません" description="検索条件を変更してください。"/>}</div><p className="table-foot"><ShieldCheck size={15}/>「稼働」「総数」はスプレッドシートの自動計算結果です。割当・返却は「個人別の使用状況」から操作できます。</p></>}
+    {page==='stock'&&<StockOperations rows={rows} busy={busy} onSubmit={adjustInventory} onNewAsset={()=>setModal({kind:'create'})}/>}
+    {page==='transfer'&&<TransferOperations rows={rows} people={availablePeople} busy={busy} onSubmit={(row,person,delta)=>changeAllocation(row,person,delta,false,false)}/>}
+    {page==='assets'&&<><div className="toolbar"><div className="search"><Search size={18}/><input aria-label="機材を検索" placeholder="機材名、型番、備考で検索..." value={query} onChange={e=>setQuery(e.target.value)}/>{query&&<button title="検索を消去" onClick={()=>setQuery('')}><X size={16}/></button>}</div><div className="category-select"><Filter size={15}/><select value={category} onChange={e=>setCategory(e.target.value)}>{categories.map(c=><option key={c}>{c}</option>)}</select><ChevronDown size={14}/></div><span className="result-count">{filteredRows.length} 件の機材</span></div><div className="table-wrap"><table className="asset-table"><thead><tr><th>機材情報</th><th>カテゴリ</th><th className="num">稼働</th><th className="num">備品</th><th className="num">総数</th><th className="right">操作</th></tr></thead><tbody>{filteredRows.map(r=><tr key={r.sheetRow} className="asset-row-clickable" tabIndex={0} role="button" aria-label={`${r.name}の機材情報を編集`} onClick={()=>setModal({kind:'edit',row:r})} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();setModal({kind:'edit',row:r})}}}><td><div className="asset-cell"><span className="equipment-icon"><Monitor size={19}/></span><div><strong>{r.name}</strong><small>{r.model||'型番未登録'}</small></div></div></td><td><Tag color={r.category==='作業環境'?'blue':r.category==='周辺機器'?'purple':'neutral'}>{r.category||'未分類'}</Tag></td><td className="num"><b>{r.active===''?'—':r.active}</b></td><td className="num"><b>{r.spares===''?'—':r.spares}</b></td><td className="num"><b>{r.total===''?'—':r.total}</b></td><td className="right"><div className="row-actions"><button className="small-button subtle" onClick={e=>{e.stopPropagation();setModal({kind:'edit',row:r})}}>編集 <ChevronRight size={14}/></button></div></td></tr>)}</tbody></table>{filteredRows.length===0&&<Blank icon={Search} title="該当する機材がありません" description="検索条件を変更してください。"/>}</div><p className="table-foot"><ShieldCheck size={15}/>「稼働」「総数」はスプレッドシートの自動計算結果です。入庫・処分や貸出・返却は専用ワークスペースから操作できます。</p></>}
     {page==='people'&&<>
       <div className="people-toolbar">
         <div className="people-toolbar-left">
@@ -235,8 +261,75 @@ function Dashboard({summary,rows,people,history,onNavigate,onSelectPerson}){
   const topPeople=people.map(p=>({...p,qty:rows.reduce((a,r)=>a+itemCount(r,p),0),types:rows.filter(r=>itemCount(r,p)>0).length})).sort((a,b)=>b.qty-a.qty).slice(0,6);
   const cat=Object.entries(rows.reduce((a,r)=>{const k=r.category||'未分類';a[k]=(a[k]||0)+1;return a},{})).sort((a,b)=>b[1]-a[1]);
   const max=Math.max(...topPeople.map(p=>p.qty),1);
-  return <><div className="stat-grid">{stats.map(s=><div className="stat-card" key={s.label}><div className="stat-first"><span>{s.label}</span><span className={'stat-icon '+s.kind}><s.icon size={21}/></span></div><div className="stat-value">{fmt(s.value)} <small>{s.unit}</small></div><p>{s.detail}</p></div>)}</div><div className="dash-grid"><section className="panel"><div className="panel-title"><div><h3>スタッフ別 使用状況</h3><p>現在の割当点数が多い順</p></div><button className="text-link" onClick={()=>onNavigate('people')}>すべて見る <ArrowRight size={15}/></button></div><div className="people-bars">{topPeople.length?topPeople.map((p,i)=><button key={p.column} className="people-bar" onClick={()=>onSelectPerson(p.column)}><span className="person-avatar large">{p.name.slice(0,1)}</span><span className="bar-body"><span className="bar-label"><strong>{p.name}</strong><small>{p.types}種類 / {p.qty}点</small></span><span className="bar-track"><span style={{width:`${Math.max(2,p.qty/max*100)}%`}}/></span></span></button>):<Blank icon={UsersRound} title="割当がありません" description="スタッフの列を設定してください。"/>}</div></section><section className="panel"><div className="panel-title"><div><h3>カテゴリ別 機材</h3><p>カテゴリごとの登録種類数</p></div><span className="mini-icon"><SlidersHorizontal size={18}/></span></div><div className="category-list">{cat.slice(0,7).map(([name,n],i)=><div className="category-row" key={name}><div className="category-name"><span className={'category-dot d'+(i%5)}/><strong>{name}</strong></div><div className="category-progress"><span style={{width:`${n/Math.max(rows.length,1)*100}%`}}/></div><span className="category-n">{n} 種類</span></div>)}{cat.length===0&&<Blank icon={Package} title="機材がありません" description="機材一覧から追加してください。"/>}</div><div className="panel-bottom">全 {rows.length} 種類を管理中</div></section></div><section className="panel recent-panel"><div className="panel-title"><div><h3>最近の操作</h3><p>Webで更新された内容</p></div><button className="text-link" onClick={()=>onNavigate('history')}>履歴を見る <ArrowRight size={15}/></button></div>{history.length?<div className="recent-list">{history.slice(0,4).map((h,i)=><div className="recent-row" key={i}><div className="recent-icon"><ClipboardList size={17}/></div><div><strong>{h.actor||'担当者'} <span>が「{h.asset}」を{h.action}</span></strong><p>{h.person||'備品情報'} · {h.before||'空欄'} → {h.after||'空欄'}</p></div><time>{dateTime(h.time)}</time></div>)}</div>:<Blank icon={History} title="操作履歴はまだありません" description="機材の編集や割当を行うとここに表示されます。"/>}</section></>
+  return <><div className="stat-grid">{stats.map(s=><div className="stat-card" key={s.label}><div className="stat-first"><span>{s.label}</span><span className={'stat-icon '+s.kind}><s.icon size={21}/></span></div><div className="stat-value">{fmt(s.value)} <small>{s.unit}</small></div><p>{s.detail}</p></div>)}</div><section className="quick-actions" aria-label="機材操作の案内">
+    <div className="quick-actions-heading"><div><h2>何をしますか？</h2><p>操作する内容を選ぶだけで、必要な数字を自動で更新します。</p></div></div>
+    <div className="quick-actions-grid">
+      <button type="button" className="quick-action-card" onClick={()=>onNavigate('stock')}><span className="quick-action-icon stock"><Warehouse size={23}/></span><span className="quick-action-body"><strong>機材を仕入れる・処分する</strong><small>保管中の備品数を追加／減算する</small><em>入庫・処分の入力はこちら</em></span><ArrowRight size={19}/></button>
+      <button type="button" className="quick-action-card" onClick={()=>onNavigate('transfer')}><span className="quick-action-icon transfer"><UsersRound size={23}/></span><span className="quick-action-body"><strong>機材を使う・返す</strong><small>スタッフを選んで貸出／返却する</small><em>貸出・返却の入力はこちら</em></span><ArrowRight size={19}/></button>
+      <button type="button" className="quick-action-card secondary" onClick={()=>onNavigate('assets')}><span className="quick-action-icon"><Boxes size={20}/></span><span className="quick-action-body"><strong>機材の情報を確認・編集</strong><small>機材名、型番、備考などを管理</small></span><ArrowRight size={19}/></button>
+      <button type="button" className="quick-action-card secondary" onClick={()=>onNavigate('people')}><span className="quick-action-icon"><UserRound size={20}/></span><span className="quick-action-body"><strong>誰が何を使っているか確認</strong><small>個人別・全員一覧で使用状況を見る</small></span><ArrowRight size={19}/></button>
+    </div>
+  </section><div className="dash-grid"><section className="panel"><div className="panel-title"><div><h3>スタッフ別 使用状況</h3><p>現在の割当点数が多い順</p></div><button className="text-link" onClick={()=>onNavigate('people')}>すべて見る <ArrowRight size={15}/></button></div><div className="people-bars">{topPeople.length?topPeople.map((p,i)=><button key={p.column} className="people-bar" onClick={()=>onSelectPerson(p.column)}><span className="person-avatar large">{p.name.slice(0,1)}</span><span className="bar-body"><span className="bar-label"><strong>{p.name}</strong><small>{p.types}種類 / {p.qty}点</small></span><span className="bar-track"><span style={{width:`${Math.max(2,p.qty/max*100)}%`}}/></span></span></button>):<Blank icon={UsersRound} title="割当がありません" description="スタッフの列を設定してください。"/>}</div></section><section className="panel"><div className="panel-title"><div><h3>カテゴリ別 機材</h3><p>カテゴリごとの登録種類数</p></div><span className="mini-icon"><SlidersHorizontal size={18}/></span></div><div className="category-list">{cat.slice(0,7).map(([name,n],i)=><div className="category-row" key={name}><div className="category-name"><span className={'category-dot d'+(i%5)}/><strong>{name}</strong></div><div className="category-progress"><span style={{width:`${n/Math.max(rows.length,1)*100}%`}}/></div><span className="category-n">{n} 種類</span></div>)}{cat.length===0&&<Blank icon={Package} title="機材がありません" description="機材一覧から追加してください。"/>}</div><div className="panel-bottom">全 {rows.length} 種類を管理中</div></section></div><section className="panel recent-panel"><div className="panel-title"><div><h3>最近の操作</h3><p>Webで更新された内容</p></div><button className="text-link" onClick={()=>onNavigate('history')}>履歴を見る <ArrowRight size={15}/></button></div>{history.length?<div className="recent-list">{history.slice(0,4).map((h,i)=><div className="recent-row" key={i}><div className="recent-icon"><ClipboardList size={17}/></div><div><strong>{h.actor||'担当者'} <span>が「{h.asset}」を{h.action}</span></strong><p>{h.person||'備品情報'} · {h.before||'空欄'} → {h.after||'空欄'}</p></div><time>{dateTime(h.time)}</time></div>)}</div>:<Blank icon={History} title="操作履歴はまだありません" description="機材の編集や割当を行うとここに表示されます。"/>}</section></>
 }
+// Operation-only workspaces keep quantity changes distinct from freeform cell editing.
+function StockOperations({rows,busy,onSubmit,onNewAsset}){
+  const [mode,setMode]=useState('incoming');
+  const [sheetRow,setSheetRow]=useState('');
+  const [quantity,setQuantity]=useState('1');
+  const [note,setNote]=useState('');
+  const [search,setSearch]=useState('');
+  const filtered=useMemo(()=>rows.filter(r=>[r.name,r.model,r.category].join(' ').toLocaleLowerCase().includes(search.toLocaleLowerCase())),[rows,search]);
+  const selected=rows.find(r=>String(r.sheetRow)===String(sheetRow))||filtered[0];
+  const before=count(selected?.spares);
+  const q=Number(quantity);
+  const delta=mode==='incoming'?q:-q;
+  const valid=!!selected && Number.isSafeInteger(q)&&q>=1&&q<=99999 && before+delta>=0 && before+delta<=99999;
+  const submit=e=>{e.preventDefault();if(valid&&!busy)onSubmit(selected,delta,note)};
+  return <section className="operation-panel">
+    <div className="operation-intro"><span className="operation-hero-icon"><Warehouse size={25}/></span><div><h2>機材の入庫・処分</h2><p>機材を選んで点数を入力するだけ。スタッフの選択は不要です。</p></div></div>
+    <form className="operation-form" onSubmit={submit}>
+      <div className="operation-toggle" role="group" aria-label="入庫か処分か"><button type="button" className={mode==='incoming'?'selected':''} onClick={()=>setMode('incoming')}><Plus size={17}/> 仕入れ・入庫</button><button type="button" className={mode==='disposal'?'selected':''} onClick={()=>setMode('disposal')}><Minus size={17}/> 処分・廃棄</button></div>
+      <label className="operation-field"><span>1. 機材を探す</span><div className="operation-search"><Search size={17}/><input value={search} onChange={e=>{setSearch(e.target.value);setSheetRow('')}} placeholder="機材名・カテゴリ・型番で検索" /></div></label>
+      <label className="operation-field"><span>2. 対象の機材を選ぶ</span><div className="operation-select"><Boxes size={17}/><select aria-label="入庫または処分する機材" value={selected?.sheetRow||''} onChange={e=>setSheetRow(e.target.value)} disabled={!filtered.length}>{filtered.map(r=><option key={r.sheetRow} value={r.sheetRow}>{r.name}{r.model?`（${r.model}）`:''} ／ 備品 {count(r.spares)}点</option>)}</select><ChevronDown size={16}/></div></label>
+      <label className="operation-field"><span>3. {mode==='incoming'?'入庫':'処分'}する数量</span><div className="operation-quantity"><input aria-label="入庫または処分する数量" type="number" min="1" max="99999" step="1" value={quantity} onChange={e=>setQuantity(e.target.value)} /><span>点</span></div></label>
+      <label className="operation-field"><span>メモ（任意）</span><input className="operation-note" value={note} onChange={e=>setNote(e.target.value)} maxLength="300" placeholder="例：追加購入分、故障のため廃棄"/></label>
+      <div className="operation-result"><div><small>現在の備品数</small><strong>{selected?fmt(before):'—'} <span>点</span></strong></div><ArrowRight size={20}/><div><small>更新後の備品数</small><strong>{valid?fmt(before+delta):'—'} <span>点</span></strong></div></div>
+      {selected&&!valid&&<p className="operation-validation">数量が不正か、保管中の備品数を超えています。割当中の機材は先に返却してください。</p>}
+      <button className="button primary operation-submit" type="submit" disabled={!valid||busy}>{busy?<Spinner/>:<Check size={18}/>} {mode==='incoming'?'入庫を確定する':'処分を確定する'}</button>
+      <p className="operation-help"><ShieldCheck size={16}/> G列の備品数だけ更新します。稼働・総数の計算式や個人別の割当数は変更しません。</p>
+    </form>
+    <div className="operation-bottom"><p>まだ登録されていない機材ですか？</p><button className="button light" onClick={onNewAsset}><Plus size={17}/> 新しい機材を登録</button></div>
+  </section>;
+}
+function TransferOperations({rows,people,busy,onSubmit}){
+  const [mode,setMode]=useState('checkout');
+  const [personColumn,setPersonColumn]=useState('');
+  const [sheetRow,setSheetRow]=useState('');
+  const [quantity,setQuantity]=useState('1');
+  const [search,setSearch]=useState('');
+  const person=people.find(p=>p.column===personColumn)||people[0];
+  const filtered=useMemo(()=>rows.filter(r=>[r.name,r.model,r.category].join(' ').toLocaleLowerCase().includes(search.toLocaleLowerCase()) && (mode==='checkout'?count(r.spares)>0:!!person&&itemCount(r,person)>0)),[rows,search,mode,person]);
+  const selected=filtered.find(r=>String(r.sheetRow)===String(sheetRow))||filtered[0];
+  const stock=count(selected?.spares),assigned=person&&selected?itemCount(selected,person):0;
+  const q=Number(quantity),delta=mode==='checkout'?q:-q;
+  const valid=!!person&&!!selected&&Number.isSafeInteger(q)&&q>=1&&q<=99999&&(mode==='checkout'?q<=stock:q<=assigned);
+  return <section className="operation-panel">
+    <div className="operation-intro"><span className="operation-hero-icon"><UsersRound size={25}/></span><div><h2>スタッフへの貸出・返却</h2><p>「誰が」「どの機材を」「何点」使う・返すかを選ぶと、備品数も自動で変わります。</p></div></div>
+    <form className="operation-form" onSubmit={e=>{e.preventDefault();if(valid&&!busy)onSubmit(selected,person,delta)}}>
+      <div className="operation-toggle" role="group" aria-label="貸出か返却か"><button type="button" className={mode==='checkout'?'selected':''} onClick={()=>{setMode('checkout');setSheetRow('')}}><ArrowUpRight size={17}/> 貸し出す・使う</button><button type="button" className={mode==='return'?'selected':''} onClick={()=>{setMode('return');setSheetRow('')}}><ArrowDownRight size={17}/> 返却する</button></div>
+      <label className="operation-field"><span>1. 誰が使う・返す？</span><div className="operation-select"><UserRound size={17}/><select aria-label="対象スタッフ" value={person?.column||''} onChange={e=>{setPersonColumn(e.target.value);setSheetRow('')}} disabled={!people.length}>{people.map(p=><option value={p.column} key={p.column}>{p.name}</option>)}</select><ChevronDown size={16}/></div></label>
+      <label className="operation-field"><span>2. 機材を探す</span><div className="operation-search"><Search size={17}/><input value={search} onChange={e=>{setSearch(e.target.value);setSheetRow('')}} placeholder="機材名・カテゴリ・型番で検索" /></div></label>
+      <label className="operation-field"><span>3. 対象の機材</span><div className="operation-select"><Boxes size={17}/><select aria-label="貸出・返却する機材" value={selected?.sheetRow||''} onChange={e=>setSheetRow(e.target.value)} disabled={!filtered.length}>{filtered.map(r=><option value={r.sheetRow} key={r.sheetRow}>{r.name}{r.model?`（${r.model}）`:''} ／ {mode==='checkout'?`備品 ${count(r.spares)}`:`使用中 ${itemCount(r,person)}`}点</option>)}</select><ChevronDown size={16}/></div></label>
+      <label className="operation-field"><span>4. {mode==='checkout'?'貸し出す':'返却する'}数量</span><div className="operation-quantity"><input type="number" min="1" max="99999" step="1" value={quantity} onChange={e=>setQuantity(e.target.value)} aria-label="貸出・返却する数量" /><span>点</span></div></label>
+      <div className="operation-result"><div><small>{person?.name||'スタッフ'}さんの使用数</small><strong>{selected?fmt(assigned):'—'} <span>→ {valid?fmt(assigned+delta):'—'} 点</span></strong></div><ArrowRight size={20}/><div><small>備品（保管分）</small><strong>{selected?fmt(stock):'—'} <span>→ {valid?fmt(stock-delta):'—'} 点</span></strong></div></div>
+      {!filtered.length&&<p className="operation-help">{mode==='checkout'?'貸出可能な機材がありません。':'このスタッフに割り当てられている機材がありません。'}</p>}
+      {selected&&!valid&&<p className="operation-validation">{mode==='checkout'?'貸出数が備品数を超えています。':'返却数が使用中の数量を超えています。'}</p>}
+      <button className="button primary operation-submit" type="submit" disabled={!valid||busy}>{busy?<Spinner/>:<Check size={18}/>} {mode==='checkout'?'貸出を確定する':'返却を確定する'}</button>
+      <p className="operation-help"><ShieldCheck size={16}/> スタッフ列とG列をまとめて更新します。操作した人の選択は任意です。</p>
+    </form>
+  </section>;
+}
+
 function PersonDetail({person,rows,busy,onChange,onAssign}){
   const [term,setTerm]=useState('');
   const assigned=rows.filter(r=>itemCount(r,person)>0);
@@ -270,7 +363,7 @@ function PeopleOverview({rows,people,query,onQueryChange,onSelect,onChange,onErr
   const [editor,setEditor]=useState(null);
   const inputRef=useRef(null);
   const skipBlurRef=useRef(false);
-  const visiblePeople=useMemo(()=>people.filter(p=>p.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())),[people,query]);
+  const visiblePeople=useMemo(()=>people.filter(p=>!query||p.column===query),[people,query]);
   const matchedRows=useMemo(()=>rows.filter(r=>{
     const matches=[r.category,r.name,r.model,r.note].join(' ').toLocaleLowerCase().includes(equipmentQuery.trim().toLocaleLowerCase());
     return matches && (!onlyAssigned||visiblePeople.some(p=>itemCount(r,p)>0));
@@ -308,7 +401,7 @@ function PeopleOverview({rows,people,query,onQueryChange,onSelect,onChange,onErr
     </div>
     <div className="matrix-filters">
       <div className="search matrix-search"><Search size={16}/><input aria-label="機材を絞り込み" placeholder="機材名・型番・カテゴリで検索" value={equipmentQuery} onChange={e=>setEquipmentQuery(e.target.value)}/>{equipmentQuery&&<button type="button" aria-label="機材検索をクリア" onClick={()=>setEquipmentQuery('')}><X size={14}/></button>}</div>
-      <div className="search matrix-search"><UsersRound size={16}/><input aria-label="スタッフを絞り込み" placeholder="スタッフ名で列を絞る" value={query} onChange={e=>onQueryChange(e.target.value)}/>{query&&<button type="button" aria-label="スタッフ検索をクリア" onClick={()=>onQueryChange('')}><X size={14}/></button>}</div>
+      <div className="matrix-column-picker"><UsersRound size={16}/><select aria-label="スタッフ別で列を絞る" value={query} onChange={e=>onQueryChange(e.target.value)}><option value="">全スタッフの列を表示</option>{people.map(p=><option key={p.column} value={p.column}>{p.name}</option>)}</select><ChevronDown size={15}/></div>
       <label className="matrix-check"><input type="checkbox" checked={onlyAssigned} onChange={e=>setOnlyAssigned(e.target.checked)}/> 割当のある機材だけ</label>
       <label className="matrix-page-size">表示行数 <select value={pageSize} onChange={e=>setPageSize(Number(e.target.value))}><option value={50}>50</option><option value={100}>100</option><option value={200}>200</option><option value={0}>すべて</option></select></label>
     </div>
@@ -370,10 +463,10 @@ function AssignToPersonModal({person,rows,busy,onClose,onSubmit}){
 function EditModal({row,busy,onClose,onSave}){
   const [values,setValues]=useState(Object.fromEntries(FIELDS.map(([col])=>[FIELD_MAP[col],String(row[FIELD_MAP[col]]||'')])));
   const set=(field,value)=>setValues(v=>({...v,[field]:value}));
-  return <Modal title="機材情報を編集" subtitle={`スプレッドシート ${row.sheetRow} 行目 / F・H列は自動計算のため編集不可`} onClose={onClose} wide><form onSubmit={e=>{e.preventDefault();onSave(values)}} className="edit-form"><div className="form-grid">{FIELDS.map(([col,label])=><label key={col} className={'form-field '+(['D'].includes(col)?'full-col':'')}><span>{label}{col==='B'&&<span className="required"> *</span>}</span>{col==='D'?<textarea value={values.note} onChange={e=>set('note',e.target.value)} rows={3} placeholder="補足情報や保管場所"/>:<input value={values[FIELD_MAP[col]]} onChange={e=>set(FIELD_MAP[col],e.target.value)} required={col==='B'} type={['G','J'].includes(col)?'number':'text'} min={['G','J'].includes(col)?'0':undefined} placeholder={col==='I'||col==='E'?'YYYY/MM/DD':''}/>}</label>)}</div><div className="modal-hint"><ShieldCheck size={16}/> 変更内容は原本シートに書き込まれます。計算式・書式は保持します。</div><div className="modal-actions"><button type="button" className="button light" disabled={busy} onClick={onClose}>キャンセル</button><button className="button primary" type="submit" disabled={busy}>{busy?<Spinner/>:<Check size={16}/>} 変更を保存</button></div></form></Modal>
+  return <Modal title="機材情報を編集" subtitle={`スプレッドシート ${row.sheetRow} 行目 / F・H列は自動計算のため編集不可`} onClose={onClose} wide><form onSubmit={e=>{e.preventDefault();onSave(values)}} className="edit-form"><div className="form-grid">{FIELDS.map(([col,label])=><label key={col} className={'form-field '+(['D'].includes(col)?'full-col':'')}><span>{label}{col==='B'&&<span className="required"> *</span>}</span>{col==='D'?<textarea value={values.note} onChange={e=>set('note',e.target.value)} rows={3} placeholder="補足情報や保管場所"/>:<input value={values[FIELD_MAP[col]]} onChange={e=>set(FIELD_MAP[col],e.target.value)} required={col==='B'} type={['G','J'].includes(col)?'number':'text'} min={['G','J'].includes(col)?'0':undefined} placeholder={col==='I'||col==='E'?'YYYY/MM/DD':''}/>}</label>)}</div><div className="modal-hint"><ShieldCheck size={16}/> 操作する人の選択なしで保存できます。未選択の場合、変更履歴には「未指定」と記録されます。変更内容は原本シートに反映されます。</div><div className="modal-actions"><button type="button" className="button light" disabled={busy} onClick={onClose}>キャンセル</button><button className="button primary" type="submit" disabled={busy}>{busy?<Spinner/>:<Check size={16}/>} 変更を保存</button></div></form></Modal>
 }
 function CreateModal({categories,busy,onClose,onSave}){
   const [values,setValues]=useState({category:categories[0]||'作業環境',name:'',model:'',note:'',spares:'1',purchasedAt:'',lifespan:''});const set=(key,value)=>setValues(v=>({...v,[key]:value}));
-  return <Modal title="新しい機材を追加" subtitle="スプレッドシートの最終データ行の下に登録します。" onClose={onClose}><form className="edit-form" onSubmit={e=>{e.preventDefault();onSave(values)}}><label className="form-field"><span>機材名 <span className="required">*</span></span><input autoFocus required value={values.name} onChange={e=>set('name',e.target.value)} placeholder="例：モニター"/></label><label className="form-field"><span>カテゴリ</span><input list="category-list" value={values.category} onChange={e=>set('category',e.target.value)} placeholder="作業環境"/><datalist id="category-list">{categories.map(c=><option key={c} value={c}/>)}</datalist></label><label className="form-field"><span>型番</span><input value={values.model} onChange={e=>set('model',e.target.value)} placeholder="製品・型番"/></label><label className="form-field"><span>備品数（保管分）</span><input type="number" min="0" required value={values.spares} onChange={e=>set('spares',e.target.value)}/></label><label className="form-field"><span>購入日</span><input value={values.purchasedAt} placeholder="YYYY/MM/DD" onChange={e=>set('purchasedAt',e.target.value)}/></label><label className="form-field"><span>耐用年数</span><input type="number" min="0" value={values.lifespan} onChange={e=>set('lifespan',e.target.value)}/></label><label className="form-field"><span>備考</span><textarea rows="2" value={values.note} onChange={e=>set('note',e.target.value)}/></label><div className="modal-hint"><CircleAlert size={16}/> 新規行では上の行の書式・入力規則・数式を引き継ぎます。原本の数式構成は事前に確認してください。</div><div className="modal-actions"><button type="button" className="button light" onClick={onClose} disabled={busy}>キャンセル</button><button type="submit" className="button primary" disabled={busy}>{busy?<Spinner/>:<Plus size={17}/>} 登録する</button></div></form></Modal>
+  return <Modal title="新しい機材を追加" subtitle="スプレッドシートの最終データ行の下に登録します。" onClose={onClose}><form className="edit-form" onSubmit={e=>{e.preventDefault();onSave(values)}}><label className="form-field"><span>機材名 <span className="required">*</span></span><input autoFocus required value={values.name} onChange={e=>set('name',e.target.value)} placeholder="例：モニター"/></label><label className="form-field"><span>カテゴリ</span><input list="category-list" value={values.category} onChange={e=>set('category',e.target.value)} placeholder="作業環境"/><datalist id="category-list">{categories.map(c=><option key={c} value={c}/>)}</datalist></label><label className="form-field"><span>型番</span><input value={values.model} onChange={e=>set('model',e.target.value)} placeholder="製品・型番"/></label><label className="form-field"><span>備品数（保管分）</span><input type="number" min="0" required value={values.spares} onChange={e=>set('spares',e.target.value)}/></label><label className="form-field"><span>購入日</span><input value={values.purchasedAt} placeholder="YYYY/MM/DD" onChange={e=>set('purchasedAt',e.target.value)}/></label><label className="form-field"><span>耐用年数</span><input type="number" min="0" value={values.lifespan} onChange={e=>set('lifespan',e.target.value)}/></label><label className="form-field"><span>備考</span><textarea rows="2" value={values.note} onChange={e=>set('note',e.target.value)}/></label><div className="modal-hint"><CircleAlert size={16}/> 操作する人の選択なしで登録できます（履歴は「未指定」）。新規行は上の行の書式・入力規則・数式を引き継ぎます。</div><div className="modal-actions"><button type="button" className="button light" onClick={onClose} disabled={busy}>キャンセル</button><button type="submit" className="button primary" disabled={busy}>{busy?<Spinner/>:<Plus size={17}/>} 登録する</button></div></form></Modal>
 }
 createRoot(document.getElementById('root')).render(<App/>);
